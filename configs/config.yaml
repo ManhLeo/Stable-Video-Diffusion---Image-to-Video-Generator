@@ -1,0 +1,56 @@
+# Model Configuration for SVD
+model:
+  id: "stabilityai/stable-video-diffusion-img2vid"
+  revision: "main"
+  use_fp16: true
+
+# Generation defaults
+generation:
+  default_num_frames: 16
+  min_frames: 8
+  max_frames: 25
+  default_inference_steps: 25
+  min_steps: 15
+  max_steps: 50
+  default_fps: 8
+  default_guidance_scale: 7.5
+  default_noise_aug_strength: 0.02
+
+# Image processing
+image:
+  input_size: [512, 512]
+  supported_formats: ["jpg", "jpeg", "png", "bmp", "webp"]
+  auto_resize: true
+  maintain_aspect_ratio: true
+
+# Output settings
+output:
+  video_format: "mp4"
+  codec: "libx264"
+  quality: 8
+
+# Memory optimization
+optimization:
+  enable_attention_slicing: true
+  enable_cpu_offload: true
+  enable_sequential_cpu_offload: false
+  decode_chunk_size: 128
+
+# API settings
+api:
+  host: "0.0.0.0"
+  port: 8000
+  workers: 1
+  max_file_size_mb: 50
+  timeout_seconds: 300
+
+# Gradio settings
+gradio:
+  share: false
+  port: 7860
+  show_error: true
+
+# Logging
+logging:
+  level: "INFO"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
