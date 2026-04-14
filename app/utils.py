@@ -90,21 +90,19 @@ def resize_image_with_padding(
 
 
 def save_frames_to_video(
-    frames: List[np.ndarray],
+    frames: np.ndarray,
     output_path: str,
     fps: int = 8,
-    codec: str = "MJPG"
 ) -> None:
     """
     Save list of frames to MP4 video file.
     
     Args:
-        frames: List of numpy arrays (H, W, C) with values 0-255
+        frames: numpy array (T, H, W, C) uint8
         output_path: Path to save MP4 file
         fps: Frames per second
-        codec: Video codec to use
     """
-    if not frames:
+    if frames is None or frames.size == 0:
         raise ValueError("No frames provided")
     
     # Ensure output directory exists
@@ -112,27 +110,12 @@ def save_frames_to_video(
     
     # Use imageio for reliable MP4 writing
     try:
-        # Convert frames to uint8 if needed
-        frames_uint8 = []
-        for frame in frames:
-            if isinstance(frame, np.ndarray):
-                if frame.dtype == np.float32 or frame.dtype == np.float64:
-                    frame = (np.clip(frame, 0, 1) * 255).astype(np.uint8)
-                elif frame.dtype != np.uint8:
-                    frame = frame.astype(np.uint8)
-            frames_uint8.append(frame)
-        
         # Write with imageio (uses ffmpeg)
-        imageio.mimwrite(output_path, frames_uint8, fps=fps, codec="libx264", quality=8)
+        imageio.mimwrite(output_path, frames, fps=fps, codec="libx264", quality=8)
         logger.info(f"✓ Video saved to {output_path}")
     except Exception as e:
         logger.error(f"Error saving video: {e}")
-        # Fallback: try with opencv
-        try:
-            _save_with_opencv(output_path, frames_uint8, fps)
-        except Exception as e2:
-            logger.error(f"OpenCV fallback also failed: {e2}")
-            raise
+        raise
 
 
 def _save_with_opencv(
@@ -202,39 +185,7 @@ def save_frames_individually(
     return saved_paths
 
 
-def convert_tensor_to_frames(
-    video_tensor: np.ndarray
-) -> List[np.ndarray]:
-    """
-    Convert video tensor to list of frames.
-    
-    Args:
-        video_tensor: Tensor of shape (B, C, T, H, W) or (C, T, H, W)
-        
-    Returns:
-        List of numpy arrays in (H, W, C) format
-    """
-    # Remove batch dimension if present
-    if video_tensor.ndim == 5:
-        video_tensor = video_tensor[0]
-    
-    # Transpose from (C, T, H, W) to (T, H, W, C)
-    if video_tensor.ndim == 4:
-        video_tensor = video_tensor.transpose(1, 2, 3, 0)  # (T, H, W, C)
-    
-    frames = []
-    for t in range(video_tensor.shape[0]):
-        frame = video_tensor[t]
-        
-        # Clip and convert to uint8
-        if frame.dtype in (np.float32, np.float64):
-            frame = (np.clip(frame, -1, 1) * 127.5 + 127.5).astype(np.uint8)
-        elif frame.max() <= 1.0:
-            frame = (np.clip(frame, 0, 1) * 255).astype(np.uint8)
-        
-        frames.append(frame)
-    
-    return frames
+# convert_tensor_to_frames removed as SVDPipeline now returns uint8 numpy frames directly.
 
 
 def log_memory_usage() -> None:
@@ -244,7 +195,7 @@ def log_memory_usage() -> None:
         if torch.cuda.is_available():
             allocated = torch.cuda.memory_allocated() / 1e9
             reserved = torch.cuda.memory_reserved() / 1e9
-            logger.info(f"💾 GPU Memory - Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB")
+            logger.info(f"GPU Memory - Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB")
     except Exception as e:
         logger.debug(f"Could not log GPU memory: {e}")
 

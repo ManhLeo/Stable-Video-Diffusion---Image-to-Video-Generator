@@ -1,6 +1,6 @@
 """
-FastAPI application for Stable Video Diffusion.
-Provides REST API endpoints for video generation.
+FastAPI application for Stable Video Diffusion video generation.
+Provides REST API endpoints for high-performance image-to-video generation.
 """
 
 import os
@@ -9,6 +9,7 @@ import asyncio
 from pathlib import Path
 from typing import Optional
 from datetime import datetime
+import time
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
@@ -16,8 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
 
-from app.pipeline import SVDPipeline, SVDOptimizedPipeline
-from app.utils import load_image, save_frames_to_video
+from app.inference import VideoGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -35,42 +35,26 @@ logging.basicConfig(
 class GenerationParams(BaseModel):
     """Parameters for video generation."""
     num_frames: int = Field(
-        default=16,
-        ge=8,
+        default=14,
+        ge=14,
         le=25,
-        description="Number of frames (8-25)"
+        description="Number of frames (14 or 25)"
     )
     num_inference_steps: int = Field(
         default=25,
-        ge=15,
-        le=50,
-        description="Inference steps (15-50)"
-    )
-    fps: int = Field(
-        default=8,
-        ge=1,
-        le=60,
-        description="Frames per second"
-    )
-    guidance_scale: float = Field(
-        default=7.5,
-        ge=0.0,
-        le=20.0,
-        description="Guidance scale"
+        ge=20,
+        le=35,
+        description="Inference steps (20-35, higher=better quality but slower)"
     )
     noise_aug_strength: float = Field(
         default=0.02,
         ge=0.0,
-        le=1.0,
-        description="Noise augmentation strength"
+        le=0.1,
+        description="Noise augmentation strength (0.02-0.1)"
     )
     seed: Optional[int] = Field(
         default=None,
         description="Random seed (None for random)"
-    )
-    save_frames: bool = Field(
-        default=False,
-        description="Save individual frames"
     )
 
 
@@ -79,9 +63,10 @@ class GenerationResponse(BaseModel):
     status: str
     video_url: str
     num_frames: int
-    fps: int
+    resolution: tuple
     generation_time: float
     device: str
+    vram_used_mb: float
     message: str
 
 
@@ -89,7 +74,8 @@ class StatusResponse(BaseModel):
     """Status response."""
     status: str
     device: str
-    memory_allocated_mb: float
+    vram_used_mb: float
+    vram_available_mb: float
     message: str
 
 
@@ -99,8 +85,8 @@ class StatusResponse(BaseModel):
 
 app = FastAPI(
     title="Stable Video Diffusion API",
-    description="REST API for image-to-video generation using Stable Video Diffusion",
-    version="1.0.0",
+    description="High-performance REST API for image-to-video generation using SVD",
+    version="2.0.0",
 )
 
 # Add CORS middleware
@@ -113,7 +99,7 @@ app.add_middleware(
 )
 
 # Global pipeline instance
-pipeline: Optional[SVDPipeline] = None
+generator: Optional[VideoGenerator] = None
 outputs_dir = "outputs"
 os.makedirs(outputs_dir, exist_ok=True)
 
@@ -124,16 +110,15 @@ os.makedirs(outputs_dir, exist_ok=True)
 
 @app.on_event("startup")
 async def startup_event():
-    """Initialize pipeline on startup."""
-    global pipeline
-    logger.info("🚀 Starting SVD API...")
+    """Initialize video generator on startup."""
+    global generator
+    logger.info("🚀 Starting Stable Video Diffusion API...")
     try:
-        pipeline = SVDOptimizedPipeline(
-            enable_cpu_offload=True,
-            enable_sequential_cpu_offload=False,
+        generator = VideoGenerator(
+            device="cuda",
+            enable_optimization=True,
         )
-        pipeline.load_model()
-        logger.info("✓ Pipeline loaded successfully")
+        logger.info("✓ SVD pipeline loaded successfully")
     except Exception as e:
         logger.error(f"✗ Failed to load pipeline: {e}")
         raise
@@ -142,10 +127,10 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     """Cleanup on shutdown."""
-    global pipeline
+    global generator
     logger.info("🛑 Shutting down...")
-    if pipeline:
-        pipeline.unload_model()
+    if generator:
+        generator.unload_pipeline()
     logger.info("✓ Graceful shutdown complete")
 
 
@@ -158,16 +143,17 @@ async def root():
     """Root endpoint with API info."""
     return {
         "name": "Stable Video Diffusion API",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "docs": "/docs",
-        "status": "running"
+        "status": "running",
+        "performance": "High identity preservation, stable temporal consistency",
     }
 
 
 @app.get("/health", tags=["Health"])
 async def health_check():
     """Health check endpoint."""
-    if pipeline is None or not pipeline.model_loaded:
+    if generator is None or generator.pipeline is None:
         raise HTTPException(
             status_code=503,
             detail="Pipeline not initialized"
@@ -182,22 +168,25 @@ async def health_check():
 @app.get("/status", response_model=StatusResponse, tags=["Health"])
 async def get_status():
     """Get API and model status."""
-    if pipeline is None:
+    if generator is None or generator.pipeline is None:
         raise HTTPException(
             status_code=503,
             detail="Pipeline not initialized"
         )
     
-    stats = pipeline.get_memory_stats()
+    stats = generator.get_memory_stats()
     
     return StatusResponse(
-        status="ready" if pipeline.model_loaded else "loading",
-        device=stats.get("device", "unknown"),
-        memory_allocated_mb=stats.get("gpu_allocated_mb", 0),
-        message="Model loaded and ready" if pipeline.model_loaded else "Model loading..."
+        status="ready",
+        device=generator.device,
+        vram_used_mb=stats.get("gpu_allocated_mb", 0),
+        vram_available_mb=stats.get("gpu_free_mb", 0),
+        message="Stable Video Diffusion ready for generation"
     )
 
 
+# ============================================================================
+# Model Information Endpoints
 # ============================================================================
 # Video Generation Endpoints
 # ============================================================================
@@ -205,7 +194,10 @@ async def get_status():
 @app.post("/generate-video", response_model=GenerationResponse, tags=["Generation"])
 async def generate_video(
     image: UploadFile = File(..., description="Input image file (JPG/PNG)"),
-    params: GenerationParams = GenerationParams(),
+    num_frames: int = Field(default=14, ge=14, le=25),
+    num_inference_steps: int = Field(default=25, ge=20, le=35),
+    noise_aug_strength: float = Field(default=0.02, ge=0.0, le=0.1),
+    seed: Optional[int] = None,
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
@@ -213,20 +205,18 @@ async def generate_video(
     
     **Parameters:**
     - **image**: Input image file (required)
-    - **num_frames**: Number of frames to generate (8-25)
-    - **num_inference_steps**: Number of inference steps (15-50)
-    - **fps**: Output video frames per second
-    - **guidance_scale**: Classifier-free guidance scale
-    - **noise_aug_strength**: Noise augmentation strength
+    - **num_frames**: Number of frames (14 or 25, default 14)
+    - **num_inference_steps**: Denoising steps (20-35, default 25)
+    - **noise_aug_strength**: Noise augmentation strength (0.02-0.1, default 0.02)
     - **seed**: Random seed for reproducibility
     
     **Returns:**
     - **video_url**: URL to download generated video
-    - **num_frames**: Number of frames in video
     - **generation_time**: Time taken in seconds
+    - **vram_used_mb**: GPU memory used
     """
     
-    if pipeline is None or not pipeline.model_loaded:
+    if generator is None or generator.pipeline is None:
         raise HTTPException(
             status_code=503,
             detail="Model not loaded. Try again in a moment."
@@ -240,11 +230,10 @@ async def generate_video(
         )
     
     try:
-        import time
         start_time = time.time()
         
         # Save uploaded image temporarily
-        temp_image_path = f"/tmp/{image.filename}"
+        temp_image_path = f"temp/{image.filename}"
         os.makedirs(os.path.dirname(temp_image_path), exist_ok=True)
         
         contents = await image.read()
@@ -253,43 +242,35 @@ async def generate_video(
         
         logger.info(f"📸 Processing image: {image.filename}")
         
-        # Load image
-        pil_image = load_image(temp_image_path)
-        
-        logger.info(f"🎬 Generating video with params: {params}")
-        
         # Generate video
-        video_tensor, frames = pipeline.generate_video(
-            image=pil_image,
-            num_frames=params.num_frames,
-            num_inference_steps=params.num_inference_steps,
-            fps=params.fps,
-            guidance_scale=params.guidance_scale,
-            noise_aug_strength=params.noise_aug_strength,
-            seed=params.seed,
+        output_filename = f"video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+        output_path = os.path.join(outputs_dir, output_filename)
+        
+        output_path, metadata = generator.generate_and_save(
+            image=temp_image_path,
+            output_path=output_path,
+            num_frames=num_frames,
+            num_inference_steps=num_inference_steps,
+            noise_aug_strength=noise_aug_strength,
+            seed=seed,
         )
         
-        # Save video
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        video_filename = f"video_{timestamp}.mp4"
-        video_path = os.path.join(outputs_dir, video_filename)
-        
-        save_frames_to_video(frames, video_path, fps=params.fps)
-        
         generation_time = time.time() - start_time
+        stats = metadata.get("memory_stats", {})
         
         logger.info(f"✓ Video generated in {generation_time:.2f}s")
         
-        # Cleanup temp files
+        # Cleanup temp file
         background_tasks.add_task(os.remove, temp_image_path)
         
         return GenerationResponse(
             status="success",
-            video_url=f"/videos/{video_filename}",
-            num_frames=len(frames),
-            fps=params.fps,
+            video_url=f"/videos/{output_filename}",
+            num_frames=metadata["num_frames"],
+            resolution=metadata["resolution"],
             generation_time=generation_time,
-            device=pipeline.device,
+            device=generator.device,
+            vram_used_mb=stats.get("gpu_allocated_mb", 0),
             message="Video generated successfully"
         )
     
@@ -299,6 +280,192 @@ async def generate_video(
             status_code=500,
             detail=f"Generation failed: {str(e)}"
         )
+
+
+@app.get("/videos/{filename}", tags=["Output"])
+async def download_video(filename: str):
+    """
+    Download generated video file.
+    
+    **Parameters:**
+    - **filename**: Name of the video file to download
+    """
+    video_path = os.path.join(outputs_dir, filename)
+    
+    if not os.path.exists(video_path):
+        raise HTTPException(
+            status_code=404,
+            detail="Video file not found"
+        )
+    
+    return FileResponse(
+        path=video_path,
+        filename=filename,
+        media_type="video/mp4"
+    )
+
+
+@app.delete("/videos/{filename}", tags=["Output"])
+async def delete_video(filename: str):
+    """Delete generated video file."""
+    video_path = os.path.join(outputs_dir, filename)
+    
+    if not os.path.exists(video_path):
+        raise HTTPException(
+            status_code=404,
+            detail="Video file not found"
+        )
+    
+    try:
+        os.remove(video_path)
+        logger.info(f"🗑️  Deleted: {filename}")
+        return {"status": "deleted", "filename": filename}
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to delete file: {str(e)}"
+        )
+
+
+# ============================================================================
+# Batch Generation Endpoints
+# ============================================================================
+
+@app.post("/batch-generate", tags=["Batch"])
+async def batch_generate(
+    images: list[UploadFile] = File(...),
+    num_frames: int = Field(default=14, ge=14, le=25),
+):
+    """
+    Generate videos from multiple images using Stable Video Diffusion.
+    
+    **Note:** Sequential processing to manage memory on low-VRAM systems.
+    """
+    
+    if generator is None or generator.pipeline is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Model not loaded"
+        )
+    
+    results = []
+    
+    try:
+        for i, image in enumerate(images):
+            logger.info(f"[{i+1}/{len(images)}] Processing {image.filename}")
+            
+            # Save temporary image
+            temp_path = f"temp/{image.filename}"
+            os.makedirs(os.path.dirname(temp_path), exist_ok=True)
+            contents = await image.read()
+            with open(temp_path, "wb") as f:
+                f.write(contents)
+            
+            # Generate
+            try:
+                output_filename = f"batch_{i:03d}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+                output_path = os.path.join(outputs_dir, output_filename)
+                
+                output_path, metadata = generator.generate_and_save(
+                    image=temp_path,
+                    prompt=prompt,
+                    output_path=output_path,
+                    num_frames=num_frames,
+                )
+                
+                results.append({
+                    "input": image.filename,
+                    "video_url": f"/videos/{output_filename}",
+                    "num_frames": metadata["num_frames"],
+                    "status": "success"
+                })
+            except Exception as e:
+                logger.error(f"  Failed: {e}")
+                results.append({
+                    "input": image.filename,
+                    "status": "failed",
+                    "error": str(e)
+                })
+            finally:
+                # Cleanup
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+        
+        return {
+            "status": "complete",
+            "total": len(images),
+            "results": results
+        }
+    
+    except Exception as e:
+        logger.error(f"❌ Batch generation failed: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Batch generation failed: {str(e)}"
+        )
+
+
+# ============================================================================
+# Error Handlers
+# ============================================================================
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request, exc):
+    """Global exception handler."""
+    logger.error(f"🚨 Unhandled exception: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"}
+    )
+
+
+# ============================================================================
+# Uvicorn Configuration
+# ============================================================================
+
+def run_server(
+    host: str = "0.0.0.0",
+    port: int = 8000,
+    reload: bool = False,
+):
+    """Run the FastAPI server."""
+    uvicorn.run(
+        "api.app:app",
+        host=host,
+        port=port,
+        reload=reload,
+        log_level="info"
+    )
+
+
+if __name__ == "__main__":
+    run_server()
+
+
+
+# ============================================================================
+# Pydantic Models (already replaced above)
+# ============================================================================
+# Models defined in the new section
+
+
+# ============================================================================
+# FastAPI Application (already replaced above)
+# ============================================================================
+# Application defined in new section
+
+
+# ============================================================================
+# Health and Status Endpoints (already replaced above)
+# ============================================================================
+# Endpoints defined in new section
+
+
+# ============================================================================
+# Video Generation Endpoints (already replaced above)
+# ============================================================================
+# Endpoints defined in new section
+#        )
 
 
 @app.get("/videos/{filename}", tags=["Output"])

@@ -13,7 +13,6 @@ generation:
   min_steps: 15
   max_steps: 50
   default_fps: 8
-  default_guidance_scale: 7.5
   default_noise_aug_strength: 0.02
 
 # Image processing

@@ -83,7 +83,7 @@ def get_optimization_config() -> Dict[str, Any]:
 if __name__ == "__main__":
     # Example usage
     config = load_config()
-    print("📋 Configuration Loaded")
+    print("Configuration Loaded")
     print(f"Model ID: {config.get('model.id')}")
     print(f"Default frames: {config.get('generation.default_num_frames')}")
     print(f"Use FP16: {config.get('model.use_fp16')}")
